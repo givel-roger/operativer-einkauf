@@ -170,7 +170,7 @@ export async function PATCH(req: Request) {
   }
 
   const body = await req.json();
-  const { id, status, notes, editName, editEmail, editPhone } = body;
+  const { id, status, notes, editName, editEmail, editPhone, archiviert, absageAm, gesendetAnBachmann, bachmannStatus } = body;
   if (!id) {
     return NextResponse.json({ error: "id ist ein Pflichtfeld" }, { status: 400 });
   }
@@ -189,6 +189,10 @@ export async function PATCH(req: Request) {
     if (editName !== undefined) lead.name = editName;
     if (editEmail !== undefined) lead.email = editEmail;
     if (editPhone !== undefined) lead.phone = editPhone;
+    if (archiviert !== undefined) lead.archiviert = archiviert;
+    if (absageAm !== undefined) lead.absageAm = absageAm;
+    if (gesendetAnBachmann !== undefined) lead.gesendetAnBachmann = gesendetAnBachmann;
+    if (bachmannStatus !== undefined) lead.bachmannStatus = bachmannStatus;
     await fs.writeFile(filePath, JSON.stringify(lead, null, 2));
     return NextResponse.json({ success: true });
   } catch {

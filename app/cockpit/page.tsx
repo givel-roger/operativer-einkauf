@@ -2,6 +2,18 @@
 
 import { useState, useEffect, useCallback } from "react";
 
+type KiBewertung = {
+  zusammenfassung: string;
+  staerken: string[];
+  schwaechen: string[];
+  empfehlung: string;
+  stellenabgleich: string;
+  note: number;
+  bewertetAm: string;
+};
+
+type Datei = { name: string; anzeige: string; groesse: number; zeit: number };
+
 type Lead = {
   id: string;
   stelle: string;
@@ -16,30 +28,59 @@ type Lead = {
   status: string;
   notes: string;
   createdAt: string;
+  archiviert?: boolean;
+  absageAm?: string;
+  gesendetAnBachmann?: string;
+  bachmannStatus?: string;
+  kiBewertung?: KiBewertung | null;
+  unterlagenAnzahl?: number;
+  erinnerungAm?: string;
+  whatsappErinnerungAm?: string;
 };
 
-const STATUS_LABELS: Record<string, { label: string; color: string; bg: string }> = {
-  neu: { label: "Neu", color: "bg-red-100 text-red-700 border-red-200", bg: "bg-red-50/60" },
-  kontaktiert: { label: "Kontaktiert", color: "bg-blue-100 text-blue-700 border-blue-200", bg: "" },
-  gespraech: { label: "Gespräch", color: "bg-amber-100 text-amber-700 border-amber-200", bg: "" },
-  eingestellt: { label: "Eingestellt", color: "bg-green-100 text-green-700 border-green-200", bg: "" },
-  abgesagt: { label: "Abgesagt", color: "bg-gray-100 text-gray-500 border-gray-200", bg: "" },
+const STATUS_LABELS: Record<string, { label: string; color: string }> = {
+  neu: { label: "Neu", color: "bg-red-100 text-red-700 border-red-200" },
+  kontaktiert: { label: "Kontaktiert", color: "bg-blue-100 text-blue-700 border-blue-200" },
+  gespraech: { label: "Gespräch", color: "bg-amber-100 text-amber-700 border-amber-200" },
+  eingestellt: { label: "Eingestellt", color: "bg-green-100 text-green-700 border-green-200" },
+  abgesagt: { label: "Abgesagt", color: "bg-gray-100 text-gray-500 border-gray-200" },
 };
+
+type Tab = "aktiv" | "archiv";
+
+function tabVon(l: Lead): Tab {
+  if (l.archiviert || l.status === "abgesagt") return "archiv";
+  return "aktiv";
+}
 
 function ScoreBadge({ score }: { score: number }) {
   let color = "bg-red-100 text-red-700 border-red-200";
   if (score >= 70) color = "bg-green-100 text-green-700 border-green-200";
   else if (score >= 50) color = "bg-yellow-100 text-yellow-700 border-yellow-200";
   else if (score >= 30) color = "bg-orange-100 text-orange-700 border-orange-200";
-  return (
-    <span className={`inline-flex items-center px-2.5 py-1 rounded-full text-xs font-bold border ${color}`}>
-      {score}%
-    </span>
-  );
+  return <span className={`inline-flex items-center px-2.5 py-1 rounded-full text-xs font-bold border ${color}`}>{score}%</span>;
+}
+
+function KiNote({ note }: { note: number }) {
+  let color = "bg-red-100 text-red-700";
+  if (note >= 8) color = "bg-green-100 text-green-700";
+  else if (note >= 6) color = "bg-yellow-100 text-yellow-700";
+  else if (note >= 4) color = "bg-orange-100 text-orange-700";
+  return <span className={`inline-flex items-center px-2 py-0.5 rounded-full text-xs font-bold ${color}`}>KI {note}/10</span>;
 }
 
 function datum(iso: string) {
   return new Date(iso).toLocaleString("de-CH", { timeZone: "Europe/Zurich", day: "2-digit", month: "2-digit", year: "numeric", hour: "2-digit", minute: "2-digit" });
+}
+
+function datumKurz(iso: string) {
+  return new Date(iso).toLocaleDateString("de-CH", { timeZone: "Europe/Zurich", day: "2-digit", month: "2-digit", year: "numeric" });
+}
+
+function formatGroesse(bytes: number) {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
 export default function Cockpit() {
@@ -60,6 +101,7 @@ export default function Cockpit() {
   const [selected, setSelected] = useState<Lead | null>(null);
   const [sortBy, setSortBy] = useState<"score" | "date">("score");
   const [filterStatus, setFilterStatus] = useState<string>("alle");
+  const [activeTab, setActiveTab] = useState<Tab>("aktiv");
   const [editing, setEditing] = useState(false);
   const [editName, setEditName] = useState("");
   const [editEmail, setEditEmail] = useState("");
@@ -67,12 +109,16 @@ export default function Cockpit() {
   const [editNotes, setEditNotes] = useState("");
   const [deleteConfirm, setDeleteConfirm] = useState<string | null>(null);
 
+  // Feature states
+  const [unterlagen, setUnterlagen] = useState<Datei[]>([]);
+  const [kiBusy, setKiBusy] = useState(false);
+  const [bachmannVorschau, setBachmannVorschau] = useState<{ betreff: string; html: string; an: string; cc: string[]; unterlagen: string[] } | null>(null);
+  const [bachmannBusy, setBachmannBusy] = useState(false);
+  const [erinnerungBusy, setErinnerungBusy] = useState(false);
+  const [uploadBusy, setUploadBusy] = useState(false);
+
   const api = async (body: Record<string, unknown>) => {
-    const res = await fetch("/api/auth", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-    });
+    const res = await fetch("/api/auth", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
     return res.json();
   };
 
@@ -84,15 +130,18 @@ export default function Cockpit() {
     } catch { /* ignore */ }
   }, [token]);
 
+  const loadUnterlagen = useCallback(async (leadId: string) => {
+    try {
+      const res = await fetch(`/api/unterlagen?key=${encodeURIComponent(token)}&leadId=${leadId}`);
+      if (res.ok) setUnterlagen(await res.json());
+      else setUnterlagen([]);
+    } catch { setUnterlagen([]); }
+  }, [token]);
+
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     const rt = params.get("reset");
-    if (rt) {
-      setResetToken(rt);
-      setView("reset");
-      window.history.replaceState({}, "", "/cockpit");
-      return;
-    }
+    if (rt) { setResetToken(rt); setView("reset"); window.history.replaceState({}, "", "/cockpit"); return; }
     const stored = localStorage.getItem("cockpit_token");
     if (stored) {
       api({ action: "verify", token: stored }).then(r => {
@@ -144,8 +193,7 @@ export default function Cockpit() {
 
   async function updateLead(id: string, updates: Record<string, unknown>) {
     await fetch(`/api/lead?key=${encodeURIComponent(token)}`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
+      method: "PATCH", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ id, ...updates }),
     });
     loadLeads();
@@ -153,30 +201,21 @@ export default function Cockpit() {
 
   async function deleteLead(id: string) {
     await fetch(`/api/lead?key=${encodeURIComponent(token)}`, {
-      method: "DELETE",
-      headers: { "Content-Type": "application/json" },
+      method: "DELETE", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ id }),
     });
-    setDeleteConfirm(null);
-    setSelected(null);
-    loadLeads();
+    setDeleteConfirm(null); setSelected(null); loadLeads();
   }
 
   function openDetail(b: Lead) {
-    setSelected(b);
-    setEditing(false);
-    setEditName(b.name);
-    setEditEmail(b.email);
-    setEditPhone(b.phone);
-    setEditNotes(b.notes || "");
+    setSelected(b); setEditing(false); setBachmannVorschau(null);
+    setEditName(b.name); setEditEmail(b.email); setEditPhone(b.phone); setEditNotes(b.notes || "");
+    loadUnterlagen(b.id);
   }
 
   function startEdit() {
     if (!selected) return;
-    setEditName(selected.name);
-    setEditEmail(selected.email);
-    setEditPhone(selected.phone);
-    setEditNotes(selected.notes || "");
+    setEditName(selected.name); setEditEmail(selected.email); setEditPhone(selected.phone); setEditNotes(selected.notes || "");
     setEditing(true);
   }
 
@@ -185,6 +224,100 @@ export default function Cockpit() {
     await updateLead(selected.id, { editName, editEmail, editPhone, notes: editNotes });
     setSelected({ ...selected, name: editName, email: editEmail, phone: editPhone, notes: editNotes });
     setEditing(false);
+  }
+
+  async function archivieren(id: string) {
+    await updateLead(id, { status: "abgesagt", archiviert: true, absageAm: new Date().toISOString() });
+    setSelected(null); loadLeads();
+  }
+
+  async function wiederherstellen(id: string) {
+    await updateLead(id, { status: "neu", archiviert: false, absageAm: "" });
+    setSelected(null); loadLeads();
+  }
+
+  async function kiBewerten() {
+    if (!selected) return;
+    setKiBusy(true);
+    try {
+      const res = await fetch(`/api/ki?key=${encodeURIComponent(token)}`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ leadId: selected.id }),
+      });
+      const r = await res.json();
+      if (r.success) {
+        setSelected({ ...selected, kiBewertung: r.bewertung });
+        loadLeads();
+      } else { alert(r.error || "Fehler bei der KI-Bewertung"); }
+    } catch (err) { alert((err as Error).message); }
+    setKiBusy(false);
+  }
+
+  async function bachmannVorschauLaden() {
+    if (!selected) return;
+    setBachmannBusy(true);
+    try {
+      const res = await fetch(`/api/bachmann?key=${encodeURIComponent(token)}`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ leadId: selected.id, aktion: "vorschau" }),
+      });
+      const r = await res.json();
+      setBachmannVorschau(r);
+    } catch { alert("Fehler beim Laden der Vorschau"); }
+    setBachmannBusy(false);
+  }
+
+  async function bachmannAbsenden() {
+    if (!selected) return;
+    setBachmannBusy(true);
+    try {
+      const res = await fetch(`/api/bachmann?key=${encodeURIComponent(token)}`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ leadId: selected.id, aktion: "senden" }),
+      });
+      const r = await res.json();
+      if (r.success) {
+        setSelected({ ...selected, gesendetAnBachmann: new Date().toISOString(), bachmannStatus: "gesendet" });
+        setBachmannVorschau(null);
+        loadLeads();
+      } else { alert(r.error || "Fehler beim Senden"); }
+    } catch { alert("Fehler beim Senden"); }
+    setBachmannBusy(false);
+  }
+
+  async function erinnerungSenden(art: "email" | "whatsapp") {
+    if (!selected) return;
+    setErinnerungBusy(true);
+    try {
+      const res = await fetch(`/api/erinnerung?key=${encodeURIComponent(token)}`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ leadId: selected.id, art }),
+      });
+      const r = await res.json();
+      if (art === "whatsapp" && r.waLink) {
+        window.open(r.waLink, "_blank");
+        setSelected({ ...selected, whatsappErinnerungAm: new Date().toISOString() });
+      } else if (r.success) {
+        setSelected({ ...selected, erinnerungAm: new Date().toISOString() });
+      } else { alert(r.error || "Fehler"); }
+      loadLeads();
+    } catch { alert("Fehler"); }
+    setErinnerungBusy(false);
+  }
+
+  async function adminUpload(file: File) {
+    if (!selected) return;
+    setUploadBusy(true);
+    try {
+      const form = new FormData();
+      form.append("leadId", selected.id);
+      form.append("datei", file);
+      const res = await fetch(`/api/unterlagen?key=${encodeURIComponent(token)}`, { method: "PUT", body: form });
+      const r = await res.json();
+      if (r.success) { loadUnterlagen(selected.id); loadLeads(); }
+      else alert(r.error || "Fehler");
+    } catch { alert("Upload fehlgeschlagen"); }
+    setUploadBusy(false);
   }
 
   function logout() {
@@ -214,7 +347,6 @@ export default function Cockpit() {
       <div className="min-h-screen bg-gray-50 flex items-center justify-center p-5">
         <form onSubmit={handleForgot} className="bg-white rounded-2xl shadow-lg p-8 w-full max-w-sm">
           <h1 className="text-2xl font-bold text-gray-900 mb-2">Passwort vergessen</h1>
-          <p className="text-gray-500 text-sm mb-6">Gib deine E-Mail ein und wir senden dir einen Reset-Link.</p>
           {error && <p className="text-red-600 text-sm mb-4 bg-red-50 p-3 rounded-lg">{error}</p>}
           {success && <p className="text-green-600 text-sm mb-4 bg-green-50 p-3 rounded-lg">{success}</p>}
           <input type="email" value={email} onChange={e => setEmail(e.target.value)} placeholder="E-Mail" className="w-full border-2 border-gray-200 rounded-lg px-4 py-3 mb-4 focus:outline-none focus:border-blue-500" required />
@@ -230,7 +362,6 @@ export default function Cockpit() {
       <div className="min-h-screen bg-gray-50 flex items-center justify-center p-5">
         <form onSubmit={handleReset} className="bg-white rounded-2xl shadow-lg p-8 w-full max-w-sm">
           <h1 className="text-2xl font-bold text-gray-900 mb-2">Neues Passwort</h1>
-          <p className="text-gray-500 text-sm mb-6">Wähle ein neues Passwort für dein Konto.</p>
           {error && <p className="text-red-600 text-sm mb-4 bg-red-50 p-3 rounded-lg">{error}</p>}
           {success && <p className="text-green-600 text-sm mb-4 bg-green-50 p-3 rounded-lg">{success}</p>}
           <input type="password" value={newPassword} onChange={e => setNewPassword(e.target.value)} placeholder="Neues Passwort (min. 6 Zeichen)" className="w-full border-2 border-gray-200 rounded-lg px-4 py-3 mb-4 focus:outline-none focus:border-blue-500" required minLength={6} />
@@ -257,7 +388,8 @@ export default function Cockpit() {
   }
 
   // Dashboard
-  const filtered = filterStatus === "alle" ? data : data.filter(d => d.status === filterStatus);
+  const tabData = data.filter(d => tabVon(d) === activeTab);
+  const filtered = filterStatus === "alle" ? tabData : tabData.filter(d => d.status === filterStatus);
   const sorted = [...filtered].sort((a, b) => {
     if (sortBy === "score") return b.score - a.score;
     return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
@@ -265,9 +397,11 @@ export default function Cockpit() {
 
   const stats = {
     total: data.length,
+    aktiv: data.filter(d => tabVon(d) === "aktiv").length,
+    archiv: data.filter(d => tabVon(d) === "archiv").length,
     neu: data.filter(d => d.status === "neu").length,
-    avgScore: data.length ? Math.round(data.reduce((s, d) => s + d.score, 0) / data.length) : 0,
-    top: data.filter(d => d.score >= 70).length,
+    mitUnterlagen: data.filter(d => (d.unterlagenAnzahl || 0) > 0).length,
+    gesendet: data.filter(d => d.gesendetAnBachmann).length,
   };
 
   return (
@@ -285,25 +419,30 @@ export default function Cockpit() {
       </nav>
 
       <div className="max-w-[1400px] mx-auto p-6">
-        {/* Beschreibung */}
-        <div className="bg-blue-50 border border-blue-200 rounded-xl p-4 mb-6">
-          <p className="text-sm text-blue-900">
-            <strong>Bewerbungs-Cockpit</strong> — Hier siehst du alle Bewerbungen, die über die Landingpage eingegangen sind. Neue Bewerbungen sind <span className="text-red-600 font-bold">rot markiert</span> und müssen bearbeitet werden. Du kannst jeden Bewerber kontaktieren, bearbeiten oder löschen. Ändere den Status, um den Fortschritt zu verfolgen.
-          </p>
-        </div>
-
         {/* Statistiken */}
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-4 mb-6">
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-4 mb-6">
           {[
-            { label: "Total Bewerbungen", val: stats.total, color: "text-gray-900" },
+            { label: "Total", val: stats.total, color: "text-gray-900" },
             { label: "Neue", val: stats.neu, color: stats.neu > 0 ? "text-red-600" : "text-gray-400" },
-            { label: "Ø Score", val: `${stats.avgScore}%`, color: "text-yellow-600" },
-            { label: "Top-Kandidaten (≥70%)", val: stats.top, color: "text-green-600" },
+            { label: "Aktiv", val: stats.aktiv, color: "text-blue-600" },
+            { label: "Archiv", val: stats.archiv, color: "text-gray-400" },
+            { label: "Mit Unterlagen", val: stats.mitUnterlagen, color: "text-green-600" },
+            { label: "An Bachmann", val: stats.gesendet, color: "text-purple-600" },
           ].map((s) => (
-            <div key={s.label} className="bg-white rounded-xl p-5 border border-gray-200">
+            <div key={s.label} className="bg-white rounded-xl p-4 border border-gray-200">
               <p className="text-xs text-gray-500 mb-1">{s.label}</p>
               <p className={`text-2xl font-bold ${s.color}`}>{s.val}</p>
             </div>
+          ))}
+        </div>
+
+        {/* Tabs: Aktiv / Archiv */}
+        <div className="flex gap-1 mb-4">
+          {(["aktiv", "archiv"] as Tab[]).map(t => (
+            <button key={t} onClick={() => { setActiveTab(t); setFilterStatus("alle"); }}
+              className={`px-4 py-2 rounded-lg text-sm font-medium cursor-pointer transition-colors ${activeTab === t ? "bg-gray-900 text-white" : "bg-gray-100 text-gray-600 hover:bg-gray-200"}`}>
+              {t === "aktiv" ? `Aktiv (${stats.aktiv})` : `Archiv (${stats.archiv})`}
+            </button>
           ))}
         </div>
 
@@ -315,7 +454,7 @@ export default function Cockpit() {
               {[{ id: "alle", label: "Alle" }, ...Object.entries(STATUS_LABELS).map(([id, s]) => ({ id, label: s.label }))].map(f => (
                 <button key={f.id} onClick={() => setFilterStatus(f.id)}
                   className={`text-xs px-2.5 py-1 rounded-full cursor-pointer transition-colors ${filterStatus === f.id ? "bg-gray-900 text-white" : "bg-gray-100 text-gray-600 hover:bg-gray-200"}`}>
-                  {f.label}{f.id !== "alle" && ` (${data.filter(d => d.status === f.id).length})`}
+                  {f.label}{f.id !== "alle" && ` (${tabData.filter(d => d.status === f.id).length})`}
                 </button>
               ))}
             </div>
@@ -329,7 +468,7 @@ export default function Cockpit() {
         {/* Tabelle */}
         <div className="bg-white rounded-xl border border-gray-200 overflow-hidden">
           {sorted.length === 0 ? (
-            <div className="p-12 text-center text-gray-400">Keine Bewerbungen {filterStatus !== "alle" ? `mit Status "${STATUS_LABELS[filterStatus]?.label}"` : "eingegangen"}.</div>
+            <div className="p-12 text-center text-gray-400">{activeTab === "archiv" ? "Keine archivierten Bewerbungen." : "Keine aktiven Bewerbungen."}</div>
           ) : (
             <div className="overflow-x-auto">
               <table className="w-full text-sm">
@@ -337,10 +476,10 @@ export default function Cockpit() {
                   <tr className="bg-gray-50 text-left text-xs text-gray-500 uppercase tracking-wider">
                     <th className="px-4 py-3">Score</th>
                     <th className="px-4 py-3">Name</th>
-                    <th className="px-4 py-3">E-Mail</th>
-                    <th className="px-4 py-3">Telefon</th>
-                    <th className="px-4 py-3">Erfahrung</th>
-                    <th className="px-4 py-3">Quelle</th>
+                    <th className="px-4 py-3">Kontakt</th>
+                    <th className="px-4 py-3">Unterlagen</th>
+                    <th className="px-4 py-3">KI</th>
+                    <th className="px-4 py-3">Bachmann</th>
                     <th className="px-4 py-3">Status</th>
                     <th className="px-4 py-3">Datum</th>
                     <th className="px-4 py-3">Aktionen</th>
@@ -353,10 +492,27 @@ export default function Cockpit() {
                       <tr key={b.id} className={`transition-colors ${b.status === "neu" ? "bg-red-50/40 hover:bg-red-50/70" : "hover:bg-gray-50"}`}>
                         <td className="px-4 py-3"><ScoreBadge score={b.score} /></td>
                         <td className="px-4 py-3 font-medium text-gray-900">{b.name}</td>
-                        <td className="px-4 py-3"><a href={`mailto:${b.email}`} className="text-blue-600 hover:underline">{b.email}</a></td>
-                        <td className="px-4 py-3">{b.phone ? <a href={`tel:${b.phone.replace(/\s/g, "")}`} className="text-blue-600 hover:underline">{b.phone}</a> : "—"}</td>
-                        <td className="px-4 py-3 text-gray-600">{b.data?.Erfahrung || "—"}</td>
-                        <td className="px-4 py-3 text-gray-400 text-xs">{b.source}/{b.medium}</td>
+                        <td className="px-4 py-3">
+                          <a href={`mailto:${b.email}`} className="text-blue-600 hover:underline text-xs block">{b.email}</a>
+                          {b.phone && <a href={`tel:${b.phone.replace(/\s/g, "")}`} className="text-blue-600 hover:underline text-xs">{b.phone}</a>}
+                        </td>
+                        <td className="px-4 py-3">
+                          {(b.unterlagenAnzahl || 0) > 0 ? (
+                            <span className="text-green-600 text-xs font-medium">{b.unterlagenAnzahl} Datei(en)</span>
+                          ) : (
+                            <span className="text-gray-400 text-xs">—</span>
+                          )}
+                        </td>
+                        <td className="px-4 py-3">
+                          {b.kiBewertung ? <KiNote note={b.kiBewertung.note} /> : <span className="text-gray-400 text-xs">—</span>}
+                        </td>
+                        <td className="px-4 py-3">
+                          {b.gesendetAnBachmann ? (
+                            <span className="text-purple-600 text-xs font-medium">{datumKurz(b.gesendetAnBachmann)}</span>
+                          ) : (
+                            <span className="text-gray-400 text-xs">—</span>
+                          )}
+                        </td>
                         <td className="px-4 py-3">
                           <span className={`inline-block px-2.5 py-0.5 rounded-full text-xs font-semibold border ${st?.color || "bg-gray-100 text-gray-600"}`}>
                             {b.status === "neu" && "● "}{st?.label || b.status}
@@ -364,10 +520,7 @@ export default function Cockpit() {
                         </td>
                         <td className="px-4 py-3 text-gray-400 text-xs whitespace-nowrap">{datum(b.createdAt)}</td>
                         <td className="px-4 py-3">
-                          <div className="flex items-center gap-2">
-                            <button onClick={() => openDetail(b)} className="text-blue-600 hover:text-blue-800 text-xs cursor-pointer font-medium">Details</button>
-                            <button onClick={() => setDeleteConfirm(b.id)} className="text-red-400 hover:text-red-600 text-xs cursor-pointer">Löschen</button>
-                          </div>
+                          <button onClick={() => openDetail(b)} className="text-blue-600 hover:text-blue-800 text-xs cursor-pointer font-medium">Details</button>
                         </td>
                       </tr>
                     );
@@ -379,12 +532,12 @@ export default function Cockpit() {
         </div>
       </div>
 
-      {/* Löschen-Bestätigung */}
+      {/* Löschen-Dialog */}
       {deleteConfirm && (
         <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4" onClick={() => setDeleteConfirm(null)}>
           <div className="bg-white rounded-2xl p-6 max-w-sm w-full" onClick={e => e.stopPropagation()}>
             <h3 className="text-lg font-bold text-gray-900 mb-2">Bewerbung löschen?</h3>
-            <p className="text-sm text-gray-600 mb-5">Diese Bewerbung wird unwiderruflich gelöscht. Dieser Vorgang kann nicht rückgängig gemacht werden.</p>
+            <p className="text-sm text-gray-600 mb-5">Dieser Vorgang kann nicht rückgängig gemacht werden.</p>
             <div className="flex gap-3">
               <button onClick={() => deleteLead(deleteConfirm)} className="flex-1 bg-red-600 text-white py-2.5 rounded-lg text-sm font-medium hover:bg-red-700 cursor-pointer">Ja, löschen</button>
               <button onClick={() => setDeleteConfirm(null)} className="flex-1 bg-gray-100 text-gray-700 py-2.5 rounded-lg text-sm font-medium hover:bg-gray-200 cursor-pointer">Abbrechen</button>
@@ -393,20 +546,55 @@ export default function Cockpit() {
         </div>
       )}
 
-      {/* Detail-/Bearbeitungsdialog */}
-      {selected && (
+      {/* Bachmann-Vorschau-Dialog */}
+      {bachmannVorschau && selected && (
+        <div className="fixed inset-0 z-[60] bg-black/50 flex items-center justify-center p-4" onClick={() => setBachmannVorschau(null)}>
+          <div className="bg-white rounded-2xl p-6 max-w-2xl w-full max-h-[90vh] overflow-y-auto" onClick={e => e.stopPropagation()}>
+            <h3 className="text-lg font-bold text-gray-900 mb-4">Vorschau: An Bachmann senden</h3>
+            <div className="bg-gray-50 rounded-lg p-4 mb-4">
+              <p className="text-xs text-gray-500 mb-1">An: {bachmannVorschau.an}</p>
+              <p className="text-xs text-gray-500 mb-1">CC: {bachmannVorschau.cc.join(", ")}</p>
+              <p className="text-xs text-gray-500 mb-2">Betreff: {bachmannVorschau.betreff}</p>
+              {bachmannVorschau.unterlagen.length > 0 && (
+                <p className="text-xs text-gray-500">Anhänge: {bachmannVorschau.unterlagen.join(", ")}</p>
+              )}
+            </div>
+            <div className="border border-gray-200 rounded-lg p-4 mb-4" dangerouslySetInnerHTML={{ __html: bachmannVorschau.html }} />
+            <div className="flex gap-3">
+              <button onClick={bachmannAbsenden} disabled={bachmannBusy}
+                className="flex-1 bg-purple-600 text-white py-2.5 rounded-lg text-sm font-medium hover:bg-purple-700 cursor-pointer disabled:opacity-50">
+                {bachmannBusy ? "Wird gesendet..." : "Jetzt senden"}
+              </button>
+              <button onClick={() => setBachmannVorschau(null)} className="flex-1 bg-gray-100 text-gray-700 py-2.5 rounded-lg text-sm font-medium hover:bg-gray-200 cursor-pointer">Abbrechen</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Detail-Dialog */}
+      {selected && !bachmannVorschau && (
         <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4" onClick={() => setSelected(null)}>
-          <div className="bg-white rounded-2xl p-8 max-w-lg w-full max-h-[90vh] overflow-y-auto" onClick={(e) => e.stopPropagation()}>
+          <div className="bg-white rounded-2xl p-8 max-w-2xl w-full max-h-[90vh] overflow-y-auto" onClick={e => e.stopPropagation()}>
             <div className="flex items-start justify-between mb-6">
               <div>
                 <h2 className="text-xl font-bold text-gray-900">{selected.name}</h2>
                 <p className="text-sm text-gray-500">{selected.scoreLabel} · {selected.score}%</p>
               </div>
-              <ScoreBadge score={selected.score} />
+              <div className="flex gap-2">
+                <ScoreBadge score={selected.score} />
+                {selected.kiBewertung && <KiNote note={selected.kiBewertung.note} />}
+              </div>
             </div>
 
             {!editing ? (
               <>
+                {/* Gesendet-an-Bachmann-Vermerk */}
+                {selected.gesendetAnBachmann && (
+                  <div className="bg-purple-50 border border-purple-200 rounded-lg p-3 mb-4">
+                    <p className="text-sm text-purple-700 font-medium">Gesendet an Bachmann am {datumKurz(selected.gesendetAnBachmann)}</p>
+                  </div>
+                )}
+
                 {/* Kontaktdaten */}
                 <div className="bg-gray-50 rounded-lg p-4 mb-4">
                   <p className="text-xs text-gray-500 uppercase tracking-wider mb-2">Kontaktdaten</p>
@@ -416,7 +604,7 @@ export default function Cockpit() {
                   </div>
                 </div>
 
-                {/* Alle Funnel-Daten */}
+                {/* Formular-Daten */}
                 {selected.data && Object.entries(selected.data).filter(([, v]) => v).length > 0 && (
                   <div className="bg-gray-50 rounded-lg p-4 mb-4">
                     <p className="text-xs text-gray-500 uppercase tracking-wider mb-2">Angaben aus dem Bewerbungsformular</p>
@@ -428,24 +616,84 @@ export default function Cockpit() {
                   </div>
                 )}
 
-                {/* Meta-Info */}
-                <div className="grid grid-cols-2 gap-3 mb-4">
-                  <div className="bg-gray-50 rounded-lg p-3">
-                    <p className="text-xs text-gray-500">Stelle</p>
-                    <p className="text-sm font-medium">{selected.stelle}</p>
+                {/* Unterlagen */}
+                <div className="bg-gray-50 rounded-lg p-4 mb-4">
+                  <div className="flex items-center justify-between mb-2">
+                    <p className="text-xs text-gray-500 uppercase tracking-wider">Unterlagen ({unterlagen.length})</p>
+                    <label className={`text-xs px-3 py-1 rounded-full cursor-pointer transition-colors ${uploadBusy ? "bg-gray-200 text-gray-400" : "bg-blue-100 text-blue-700 hover:bg-blue-200"}`}>
+                      <input type="file" className="hidden" accept=".pdf,.jpg,.jpeg,.png,.doc,.docx" disabled={uploadBusy}
+                        onChange={e => e.target.files?.[0] && adminUpload(e.target.files[0])} />
+                      {uploadBusy ? "Lädt..." : "+ Datei hochladen"}
+                    </label>
                   </div>
-                  <div className="bg-gray-50 rounded-lg p-3">
-                    <p className="text-xs text-gray-500">Quelle</p>
-                    <p className="text-sm font-medium">{selected.source}/{selected.medium}</p>
+                  {unterlagen.length > 0 ? (
+                    <div className="space-y-1.5">
+                      {unterlagen.map(d => (
+                        <div key={d.name} className="flex items-center justify-between text-sm">
+                          <a href={`/api/unterlagen?key=${encodeURIComponent(token)}&leadId=${selected.id}&datei=${encodeURIComponent(d.name)}`}
+                            target="_blank" className="text-blue-600 hover:underline">{d.anzeige}</a>
+                          <span className="text-gray-400 text-xs">{formatGroesse(d.groesse)}</span>
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <p className="text-sm text-gray-400">Noch keine Unterlagen hochgeladen.</p>
+                  )}
+                </div>
+
+                {/* Erinnerung (wenn keine Unterlagen) */}
+                {unterlagen.length === 0 && (
+                  <div className="bg-amber-50 border border-amber-200 rounded-lg p-4 mb-4">
+                    <p className="text-xs text-amber-700 uppercase tracking-wider mb-2">Unterlagen-Erinnerung</p>
+                    {selected.erinnerungAm && <p className="text-xs text-amber-600 mb-2">Letzte E-Mail-Erinnerung: {datumKurz(selected.erinnerungAm)}</p>}
+                    {selected.whatsappErinnerungAm && <p className="text-xs text-amber-600 mb-2">Letzte WhatsApp-Erinnerung: {datumKurz(selected.whatsappErinnerungAm)}</p>}
+                    <div className="flex gap-2">
+                      <button onClick={() => erinnerungSenden("email")} disabled={erinnerungBusy}
+                        className="text-xs px-3 py-1.5 bg-amber-600 text-white rounded-lg cursor-pointer hover:bg-amber-700 disabled:opacity-50">
+                        {erinnerungBusy ? "..." : "E-Mail-Erinnerung senden"}
+                      </button>
+                      <button onClick={() => erinnerungSenden("whatsapp")} disabled={erinnerungBusy}
+                        className="text-xs px-3 py-1.5 bg-green-600 text-white rounded-lg cursor-pointer hover:bg-green-700 disabled:opacity-50">
+                        {erinnerungBusy ? "..." : "WhatsApp-Erinnerung"}
+                      </button>
+                    </div>
                   </div>
-                  <div className="bg-gray-50 rounded-lg p-3">
-                    <p className="text-xs text-gray-500">Eingegangen</p>
-                    <p className="text-sm font-medium">{datum(selected.createdAt)}</p>
+                )}
+
+                {/* KI-Bewertung */}
+                <div className="bg-gray-50 rounded-lg p-4 mb-4">
+                  <div className="flex items-center justify-between mb-2">
+                    <p className="text-xs text-gray-500 uppercase tracking-wider">KI-Einschätzung</p>
+                    <button onClick={kiBewerten} disabled={kiBusy}
+                      className={`text-xs px-3 py-1 rounded-full cursor-pointer transition-colors ${kiBusy ? "bg-gray-200 text-gray-400" : "bg-blue-100 text-blue-700 hover:bg-blue-200"}`}>
+                      {kiBusy ? "Wird bewertet..." : selected.kiBewertung ? "Neu bewerten" : "KI-Bewertung starten"}
+                    </button>
                   </div>
-                  <div className="bg-gray-50 rounded-lg p-3">
-                    <p className="text-xs text-gray-500">ID</p>
-                    <p className="text-sm font-medium text-gray-400 truncate">{selected.id}</p>
-                  </div>
+                  {selected.kiBewertung ? (
+                    <div className="space-y-3">
+                      <div className="flex items-center gap-2">
+                        <KiNote note={selected.kiBewertung.note} />
+                        <span className="text-sm font-medium text-gray-700">{selected.kiBewertung.empfehlung}</span>
+                      </div>
+                      <p className="text-sm text-gray-700">{selected.kiBewertung.zusammenfassung}</p>
+                      <p className="text-sm text-gray-600"><b>Stellenabgleich:</b> {selected.kiBewertung.stellenabgleich}</p>
+                      {selected.kiBewertung.staerken.length > 0 && (
+                        <div>
+                          <p className="text-xs text-gray-500 mb-1">Stärken:</p>
+                          <ul className="text-sm text-gray-700 list-disc list-inside">{selected.kiBewertung.staerken.map((s, i) => <li key={i}>{s}</li>)}</ul>
+                        </div>
+                      )}
+                      {selected.kiBewertung.schwaechen.length > 0 && (
+                        <div>
+                          <p className="text-xs text-gray-500 mb-1">Offene Punkte:</p>
+                          <ul className="text-sm text-gray-700 list-disc list-inside">{selected.kiBewertung.schwaechen.map((s, i) => <li key={i}>{s}</li>)}</ul>
+                        </div>
+                      )}
+                      <p className="text-xs text-gray-400">Bewertet am {datumKurz(selected.kiBewertung.bewertetAm)}</p>
+                    </div>
+                  ) : (
+                    <p className="text-sm text-gray-400">Noch keine KI-Bewertung.</p>
+                  )}
                 </div>
 
                 {/* Notizen */}
@@ -456,7 +704,7 @@ export default function Cockpit() {
                   </div>
                 )}
 
-                {/* Status ändern */}
+                {/* Status */}
                 <div className="mb-5">
                   <p className="text-xs text-gray-500 uppercase tracking-wider mb-2">Status ändern</p>
                   <div className="flex flex-wrap gap-2">
@@ -473,8 +721,19 @@ export default function Cockpit() {
                 </div>
 
                 {/* Aktionsbuttons */}
-                <div className="flex gap-2">
-                  <button onClick={startEdit} className="flex-1 bg-blue-600 text-white py-2.5 rounded-lg text-sm font-medium hover:bg-blue-700 cursor-pointer">Bearbeiten</button>
+                <div className="flex flex-wrap gap-2">
+                  <button onClick={startEdit} className="bg-blue-600 text-white px-4 py-2.5 rounded-lg text-sm font-medium hover:bg-blue-700 cursor-pointer">Bearbeiten</button>
+                  {!selected.gesendetAnBachmann && (
+                    <button onClick={bachmannVorschauLaden} disabled={bachmannBusy}
+                      className="bg-purple-600 text-white px-4 py-2.5 rounded-lg text-sm font-medium hover:bg-purple-700 cursor-pointer disabled:opacity-50">
+                      {bachmannBusy ? "..." : "An Bachmann senden"}
+                    </button>
+                  )}
+                  {tabVon(selected) === "aktiv" ? (
+                    <button onClick={() => archivieren(selected.id)} className="bg-gray-100 text-gray-600 px-4 py-2.5 rounded-lg text-sm font-medium hover:bg-gray-200 cursor-pointer border border-gray-200">Archivieren</button>
+                  ) : (
+                    <button onClick={() => wiederherstellen(selected.id)} className="bg-green-50 text-green-700 px-4 py-2.5 rounded-lg text-sm font-medium hover:bg-green-100 cursor-pointer border border-green-200">Wiederherstellen</button>
+                  )}
                   <button onClick={() => setDeleteConfirm(selected.id)} className="bg-red-50 text-red-600 px-4 py-2.5 rounded-lg text-sm font-medium hover:bg-red-100 cursor-pointer border border-red-200">Löschen</button>
                   <button onClick={() => setSelected(null)} className="bg-gray-100 text-gray-700 px-4 py-2.5 rounded-lg text-sm font-medium hover:bg-gray-200 cursor-pointer">Schliessen</button>
                 </div>
@@ -497,7 +756,7 @@ export default function Cockpit() {
                   </div>
                   <div>
                     <label className="text-xs text-gray-500 uppercase tracking-wider">Notizen</label>
-                    <textarea value={editNotes} onChange={e => setEditNotes(e.target.value)} rows={4} placeholder="Interne Notizen zu diesem Bewerber..." className="w-full border-2 border-gray-200 rounded-lg px-3 py-2 mt-1 text-sm focus:outline-none focus:border-blue-500 resize-none" />
+                    <textarea value={editNotes} onChange={e => setEditNotes(e.target.value)} rows={4} placeholder="Interne Notizen..." className="w-full border-2 border-gray-200 rounded-lg px-3 py-2 mt-1 text-sm focus:outline-none focus:border-blue-500 resize-none" />
                   </div>
                 </div>
                 <div className="flex gap-2">
